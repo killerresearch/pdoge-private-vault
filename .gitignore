@@ -1,1 +1,12 @@
-IyBEYW1sIGJ1aWxkIG91dHB1dHMgKERBUiBpcyByZWJ1aWx0IGJ5IGBkYW1sIGJ1aWxkYDsgbmV2ZXIgY29tbWl0IGl0KQouZGFtbC8KKi5kYXIKCiMgTG9jYWwgcnVuIGxvZ3MgKGV2aWRlbmNlIGxpdmVzIGluIFRFU1RfUkVQT1JULm1kLCBub3QgaW4gZ2l0KQpsb2cvCgojIExvY2FsTmV0IHJ1bnRpbWUgc3RhdGUgKGNsb25lZCBxdWlja3N0YXJ0LCB0b2tlbnMsIGxvY2FsIGVudikKbG9jYWxuZXQvcXVpY2tzdGFydC8KbG9jYWxuZXQvLnRva2VuCmxvY2FsbmV0Ly5lbnYKLmVudi5sb2NhbAo=
+# Daml build outputs (DAR is rebuilt by `daml build`; never commit it)
+.daml/
+*.dar
+
+# Local run logs (evidence lives in TEST_REPORT.md, not in git)
+log/
+
+# LocalNet runtime state (cloned quickstart, tokens, local env)
+localnet/quickstart/
+localnet/.token
+localnet/.env
+.env.local
