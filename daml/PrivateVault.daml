@@ -1,0 +1,335 @@
+-- PDOGE Private Vault — shielded-pool prototype (TESTNET / SANDBOX ONLY)
+--
+-- What this is:
+--   A Daml shielded pool for $PDOGE on Canton. Users deposit PDOGE,
+--   receive fixed-denomination ShieldedNotes, transfer notes privately
+--   inside the pool, swap notes atomically (OTC), and withdraw to a
+--   fresh address. The SupaNova Market API never sees anything that
+--   happens inside the pool — only the deposit/withdraw legs.
+--
+-- What this is NOT:
+--   * NOT the live $PDOGE token. PdogeCoin / CcCoin below are STAND-INS
+--     for the real SupaNova PDOGE instrument and Canton Coin. The real
+--     SupaNova instrument interface is not published; integration means
+--     replacing these stand-ins (see the design doc, section 7, item 2).
+--   * NOT zero-knowledge. There is no ZK proof anywhere here. The
+--     `commitment` field is a hash for integrity / selective disclosure,
+--     not a ZK proof. Daml has no in-contract ZK verifier.
+--   * NOT anonymous. Privacy here is "confidential, not anonymous":
+--     a note is visible only to its owner and the vault operator.
+--     The operator is a TRUSTED party (like a relayer).
+--   * NOT audited. Do not put real funds in this.
+--
+-- Privacy mechanism: FIXED DENOMINATIONS. Every 100-PDOGE note looks
+-- identical, so a withdrawal cannot be linked to a specific deposit
+-- as long as enough notes of that denomination are active.
+module PrivateVault where
+
+-- | Allowed PDOGE note denominations. Fixed denominations are the
+-- anonymity mechanism: every note of the same denomination is
+-- indistinguishable from every other note of that denomination.
+allowedPdogeDenominations : [Decimal]
+allowedPdogeDenominations = [10.0, 100.0, 1000.0]
+
+-- | Stand-in for a SupaNova $PDOGE instrument holding.
+-- Real integration: replace with the actual SupaNova instrument interface.
+template PdogeCoin
+  with
+    issuer : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory issuer, owner
+    ensure amount > 0.0
+
+    choice Transfer : ContractId PdogeCoin
+      with newOwner : Party
+      controller owner
+      do create this with owner = newOwner
+
+    choice Split : (ContractId PdogeCoin, ContractId PdogeCoin)
+      with amount1 : Decimal
+      controller owner
+      do
+        assert (amount1 > 0.0 && amount1 < amount)
+        c1 <- create this with amount = amount1
+        c2 <- create this with amount = amount - amount1
+        pure (c1, c2)
+
+    choice Merge : ContractId PdogeCoin
+      with other : ContractId PdogeCoin
+      controller owner
+      do
+        o <- fetch other
+        assert (o.owner == owner && o.issuer == issuer)
+        archive other
+        create this with amount = amount + o.amount
+
+-- | Stand-in for a Canton Coin (CC) holding, used as the other side of
+-- a private swap. Real integration: replace with the real CC holding.
+template CcCoin
+  with
+    issuer : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory issuer, owner
+    ensure amount > 0.0
+
+    choice TransferCc : ContractId CcCoin
+      with newOwner : Party
+      controller owner
+      do create this with owner = newOwner
+
+    choice SplitCc : (ContractId CcCoin, ContractId CcCoin)
+      with amount1 : Decimal
+      controller owner
+      do
+        assert (amount1 > 0.0 && amount1 < amount)
+        c1 <- create this with amount = amount1
+        c2 <- create this with amount = amount - amount1
+        pure (c1, c2)
+
+-- | Split a coin into pieces matching the given denominations.
+-- The last denomination keeps the remaining coin (its amount must
+-- equal that denomination; the caller guarantees the sum matches).
+splitCoin : ContractId PdogeCoin -> [Decimal] -> Update [ContractId PdogeCoin]
+splitCoin coin [] = pure []
+splitCoin coin [d] = do
+  c <- fetch coin
+  assert (c.amount == d)
+  pure [coin]
+splitCoin coin (d :: ds) = do
+  (c1, c2) <- exercise coin Split with amount1 = d
+  rest <- splitCoin c2 ds
+  pure (c1 :: rest)
+
+-- | Same splitter for the CC stand-in.
+splitCcCoin : ContractId CcCoin -> [Decimal] -> Update [ContractId CcCoin]
+splitCcCoin coin [] = pure []
+splitCcCoin coin [d] = do
+  c <- fetch coin
+  assert (c.amount == d)
+  pure [coin]
+splitCcCoin coin (d :: ds) = do
+  (c1, c2) <- exercise coin SplitCc with amount1 = d
+  rest <- splitCcCoin c2 ds
+  pure (c1 :: rest)
+
+-- | Take one held coin of the requested denomination out of the list,
+-- returning it plus the remaining list. Fails if none is held.
+takeHeldPdoge : Decimal -> [ContractId PdogeCoin] -> Update (ContractId PdogeCoin, [ContractId PdogeCoin])
+takeHeldPdoge _ [] = error "vault holds no coin of that denomination"
+takeHeldPdoge d (x :: xs) = do
+  c <- fetch x
+  if c.amount == d
+    then pure (x, xs)
+    else do
+      (found, rest) <- takeHeldPdoge d xs
+      pure (found, x :: rest)
+
+takeHeldCc : Decimal -> [ContractId CcCoin] -> Update (ContractId CcCoin, [ContractId CcCoin])
+takeHeldCc _ [] = error "vault holds no CC coin of that denomination"
+takeHeldCc d (x :: xs) = do
+  c <- fetch x
+  if c.amount == d
+    then pure (x, xs)
+    else do
+      (found, rest) <- takeHeldCc d xs
+      pure (found, x :: rest)
+
+-- | The vault. One contract per vault operator. It holds every deposited
+-- coin (as contracts owned by the operator) and enforces conservation:
+--   totalDeposited - totalWithdrawn == value of all active notes.
+-- The Vault contract is replaced (archive + recreate) on every
+-- deposit/withdraw so its counters stay exact; ShieldedNotes reference
+-- the operator PARTY, not the Vault contract id, so notes stay valid.
+template Vault
+  with
+    operator : Party
+    pdogeIssuer : Party
+    ccIssuer : Party
+    totalDepositedPdoge : Decimal
+    totalWithdrawnPdoge : Decimal
+    totalDepositedCc : Decimal
+    totalWithdrawnCc : Decimal
+    activeNotes : Int
+    heldPdoge : [ContractId PdogeCoin]
+    heldCc : [ContractId CcCoin]
+  where
+    signatory operator
+    ensure totalDepositedPdoge >= totalWithdrawnPdoge
+      && totalDepositedCc >= totalWithdrawnCc
+      && activeNotes >= 0
+
+    -- Deposit PDOGE: the depositor's coin is split into fixed
+    -- denominations, each piece is transferred to the operator, and one
+    -- ShieldedNote is minted per denomination. The commitments are
+    -- computed OFF-LEDGER by the user's browser
+    -- (sha256(denomination || secret)) and passed in; the secret never
+    -- touches the ledger.
+    choice DepositPdoge : (ContractId Vault, [ContractId ShieldedNote])
+      with
+        depositor : Party
+        coin : ContractId PdogeCoin
+        denominations : [Decimal]
+        commitments : [Text]
+      controller depositor
+      do
+        c <- fetch coin
+        assert (c.owner == depositor)
+        assert (c.issuer == pdogeIssuer)
+        assert (sum denominations == c.amount)
+        assert (length denominations == length commitments)
+        assert (all (\d -> elem d allowedPdogeDenominations) denominations)
+        pieces <- splitCoin coin denominations
+        transferred <- mapA (\p -> exercise p Transfer with newOwner = operator) pieces
+        notes <- mapA (\(d, cmt) -> create ShieldedNote with
+                        vault = operator
+                        owner = depositor
+                        asset = "PDOGE"
+                        denomination = d
+                        commitment = cmt
+                        noteId = cmt) (zip denominations commitments)
+        newVault <- create this with
+          totalDepositedPdoge = totalDepositedPdoge + c.amount
+          activeNotes = activeNotes + length denominations
+          heldPdoge = heldPdoge ++ transferred
+        pure (newVault, notes)
+
+    -- Deposit CC: same shape as DepositPdoge, but CC notes use free
+    -- denominations (the swap amount is agreed OTC between two parties,
+    -- so there is no fixed set to enforce).
+    choice DepositCc : (ContractId Vault, [ContractId ShieldedNote])
+      with
+        depositor : Party
+        coin : ContractId CcCoin
+        denominations : [Decimal]
+        commitments : [Text]
+      controller depositor
+      do
+        c <- fetch coin
+        assert (c.owner == depositor)
+        assert (c.issuer == ccIssuer)
+        assert (sum denominations == c.amount)
+        assert (length denominations == length commitments)
+        assert (all (\d -> d > 0.0) denominations)
+        pieces <- splitCcCoin coin denominations
+        transferred <- mapA (\p -> exercise p TransferCc with newOwner = operator) pieces
+        notes <- mapA (\(d, cmt) -> create ShieldedNote with
+                        vault = operator
+                        owner = depositor
+                        asset = "CC"
+                        denomination = d
+                        commitment = cmt
+                        noteId = cmt) (zip denominations commitments)
+        newVault <- create this with
+          totalDepositedCc = totalDepositedCc + c.amount
+          activeNotes = activeNotes + length denominations
+          heldCc = heldCc ++ transferred
+        pure (newVault, notes)
+
+    -- Withdraw PDOGE: burn the note, pay one held coin of the same
+    -- denomination to a NEW address chosen by the owner. The note is
+    -- archived, so it can never be withdrawn twice.
+    choice WithdrawPdoge : (ContractId Vault, ContractId PdogeCoin)
+      with
+        owner : Party
+        note : ContractId ShieldedNote
+        newOwner : Party
+      controller owner
+      do
+        n <- fetch note
+        assert (n.owner == owner)
+        assert (n.asset == "PDOGE")
+        archive note
+        (piece, rest) <- takeHeldPdoge n.denomination heldPdoge
+        paid <- exercise piece Transfer with newOwner = newOwner
+        newVault <- create this with
+          totalWithdrawnPdoge = totalWithdrawnPdoge + n.denomination
+          activeNotes = activeNotes - 1
+          heldPdoge = rest
+        pure (newVault, paid)
+
+    -- Withdraw CC: mirror of WithdrawPdoge for CC notes.
+    choice WithdrawCc : (ContractId Vault, ContractId CcCoin)
+      with
+        owner : Party
+        note : ContractId ShieldedNote
+        newOwner : Party
+      controller owner
+      do
+        n <- fetch note
+        assert (n.owner == owner)
+        assert (n.asset == "CC")
+        archive note
+        (piece, rest) <- takeHeldCc n.denomination heldCc
+        paid <- exercise piece TransferCc with newOwner = newOwner
+        newVault <- create this with
+          totalWithdrawnCc = totalWithdrawnCc + n.denomination
+          activeNotes = activeNotes - 1
+          heldCc = rest
+        pure (newVault, paid)
+
+-- | One shielded note = one fixed denomination of one asset.
+-- Visibility: ONLY the vault operator (signatory) and the owner
+-- (observer) can see this contract. Nobody else — not the public,
+-- not SupaNova's Market API — can read it. The operator is trusted.
+template ShieldedNote
+  with
+    vault : Party
+    owner : Party
+    asset : Text
+    denomination : Decimal
+    commitment : Text
+    noteId : Text
+  where
+    signatory vault
+    observer owner
+    ensure denomination > 0.0 && (asset == "PDOGE" || asset == "CC")
+
+    -- Private transfer: change the note's owner. No trade row, no
+    -- holder row, no public event. Only the old owner, the new owner
+    -- and the operator see this transaction.
+    choice TransferNote : ContractId ShieldedNote
+      with newOwner : Party
+      controller owner
+      do create this with owner = newOwner
+
+-- | A private OTC swap offer: the maker offers one note and asks for a
+-- fixed amount of the other asset. The price is agreed OFF-LEDGER
+-- between maker and taker; the vault only enforces atomicity.
+-- The operator co-signs the offer (signatory) so AcceptSwap can move
+-- notes on both sides.
+template SwapOffer
+  with
+    maker : Party
+    vault : Party
+    makerNote : ContractId ShieldedNote
+    wantAsset : Text
+    wantAmount : Decimal
+  where
+    signatory maker, vault
+    ensure wantAmount > 0.0 && (wantAsset == "PDOGE" || wantAsset == "CC")
+
+    -- Atomic swap: both notes change owner in one transaction.
+    -- If either side is wrong (wrong owner, wrong asset, wrong amount)
+    -- the whole transaction aborts and nothing moves.
+    choice AcceptSwap : (ContractId ShieldedNote, ContractId ShieldedNote)
+      with
+        taker : Party
+        takerNote : ContractId ShieldedNote
+      controller taker
+      do
+        mn <- fetch makerNote
+        tn <- fetch takerNote
+        assert (mn.owner == maker)
+        assert (tn.owner == taker)
+        assert (tn.asset == wantAsset)
+        assert (tn.denomination == wantAmount)
+        assert (mn.asset /= tn.asset)
+        archive makerNote
+        archive takerNote
+        noteForTaker <- create mn with owner = taker
+        noteForMaker <- create tn with owner = maker
+        pure (noteForTaker, noteForMaker)
