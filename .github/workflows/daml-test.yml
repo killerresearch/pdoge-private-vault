@@ -1,0 +1,54 @@
+# CI: build + run the 8 Daml scenario tests for the PDOGE private vault.
+#
+# Why this exists: `daml test` is BLOCKED on the author's local VM
+# (damlc's Haskell gRPC client gets GRPCIOTimeout ~4-5s after the
+# scenario service starts; the service itself is healthy — see
+# TEST_REPORT.md §2). GitHub-hosted runners have normal networking
+# (no egress proxy), so the scenario service should be reachable there.
+#
+# Toolchain pinned to the versions the prototype was built with:
+#   Daml SDK 2.10.0 (daml.yaml: sdk-version 2.10.0)
+#   Java 17 Temurin (same as ~/workspace/tools/jdk-17.0.21.1+2)
+#
+# Install method verified 2026-12-02: get.daml.com USAGE is
+#   get-daml.sh [VERSION]   (downloads + installs the given version)
+# and the release asset daml-sdk-2.10.0-linux.tar.gz exists at
+# https://github.com/digital-asset/daml/releases/tag/v2.10.0
+
+name: Daml tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  daml-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Daml SDK 2.10.0
+        run: |
+          curl -sSL https://get.daml.com/ | sh -s 2.10.0
+          echo "$HOME/.daml/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          java -version
+          daml version
+
+      - name: Build (daml build)
+        run: daml build
+
+      - name: Test — 8 scenario tests (daml test)
+        run: daml test --jobs 1
