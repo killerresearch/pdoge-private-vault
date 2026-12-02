@@ -55,7 +55,7 @@ testDepositTransferWithdraw = script do
   (operator, alice, bob, _carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
 
   -- Alice holds 1000 PDOGE (minted by the issuer for the test).
-  coinCid <- submit pdogeIssuer do
+  coinCid <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 1000.0
 
   -- Split off 200 PDOGE for the deposit; 800 stays outside the pool.
@@ -116,7 +116,7 @@ testPrivateSwap = script do
   (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
 
   -- Alice deposits 100 PDOGE as one note.
-  coinCid <- submit pdogeIssuer do
+  coinCid <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
   (vaultCid2, notes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
@@ -127,7 +127,7 @@ testPrivateSwap = script do
   let [aliceNote] = notes
 
   -- Carol deposits 9 CC as one note (CC uses free denominations).
-  ccCoinCid <- submit ccIssuer do
+  ccCoinCid <- submitMulti [ccIssuer, carol] [] do
     createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
   (vaultCid3, ccNotes) <- submit carol do
     exerciseCmd vaultCid2 DepositCc with
@@ -166,7 +166,7 @@ testNegativeCases : Script ()
 testNegativeCases = script do
   (operator, alice, bob, carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
 
-  coinCid <- submit pdogeIssuer do
+  coinCid <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 500.0
   (depositCoin, _rest) <- submit alice do
     exerciseCmd coinCid Split with amount1 = 200.0
@@ -192,7 +192,7 @@ testNegativeCases = script do
 
   -- 3. Free denominations are rejected for PDOGE (137.5 is not
   --    10 / 100 / 1000) — the anonymity mechanism is enforced.
-  badCoin <- submit pdogeIssuer do
+  badCoin <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 137.5
   submitMustFail alice do
     exerciseCmd vaultCid2 DepositPdoge with
@@ -202,7 +202,7 @@ testNegativeCases = script do
       commitments = ["cmt-bad-denom"]
 
   -- 4. Deposit amount must equal the sum of denominations.
-  mismatchCoin <- submit pdogeIssuer do
+  mismatchCoin <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 150.0
   submitMustFail alice do
     exerciseCmd vaultCid2 DepositPdoge with
@@ -228,7 +228,7 @@ testNegativeCases = script do
   -- Carol offers her 100-PDOGE note asking 50 CC. Alice tries to
   -- accept with her own remaining PDOGE note (note2) — a PDOGE note
   -- is not a CC note, so the asset check aborts the whole swap.
-  carolCoinCid <- submit pdogeIssuer do
+  carolCoinCid <- submitMulti [pdogeIssuer, carol] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = carol, amount = 100.0
   (vaultCid4, notes2) <- submit carol do
     exerciseCmd vaultCid3 DepositPdoge with
@@ -304,7 +304,7 @@ testInvariantConservation = script do
   (operator, alice, bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
 
   -- Alice deposits 300 PDOGE as 3x100 notes.
-  aCoin <- submit pdogeIssuer do
+  aCoin <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 300.0
   (v1, aNotes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
@@ -315,7 +315,7 @@ testInvariantConservation = script do
   checkConservation operator v1 aNotes []
 
   -- Bob deposits 1000 PDOGE as 1x1000 note.
-  bCoin <- submit pdogeIssuer do
+  bCoin <- submitMulti [pdogeIssuer, bob] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = bob, amount = 1000.0
   (v2, bNotes) <- submit bob do
     exerciseCmd v1 DepositPdoge with
@@ -326,7 +326,7 @@ testInvariantConservation = script do
   checkConservation operator v2 (aNotes ++ bNotes) []
 
   -- Carol deposits 27 CC as 3x9 notes.
-  cCoin <- submit ccIssuer do
+  cCoin <- submitMulti [ccIssuer, carol] [] do
     createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 27.0
   (v3, cNotes) <- submit carol do
     exerciseCmd v2 DepositCc with
@@ -394,7 +394,7 @@ testInvariantDoubleSpend : Script ()
 testInvariantDoubleSpend = script do
   (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
 
-  coinCid <- submit pdogeIssuer do
+  coinCid <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 200.0
   (v1, notes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
@@ -412,7 +412,7 @@ testInvariantDoubleSpend = script do
     exerciseCmd v2 WithdrawPdoge with owner = alice, note = n1, newOwner = bobFresh
 
   -- I2b: swap n2 away, then try to withdraw the OLD (archived) n2.
-  ccCoin <- submit ccIssuer do
+  ccCoin <- submitMulti [ccIssuer, carol] [] do
     createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
   (v3, ccNotes) <- submit carol do
     exerciseCmd v2 DepositCc with
@@ -444,7 +444,7 @@ testInvariantFailedSwapUnchanged : Script ()
 testInvariantFailedSwapUnchanged = script do
   (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
 
-  aCoin <- submit pdogeIssuer do
+  aCoin <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
   (v1, aNotes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
@@ -454,7 +454,7 @@ testInvariantFailedSwapUnchanged = script do
       commitments = ["cmt-fs-a"]
   let [aNote] = aNotes
 
-  cCoin <- submit ccIssuer do
+  cCoin <- submitMulti [ccIssuer, carol] [] do
     createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
   (v2, cNotes) <- submit carol do
     exerciseCmd v1 DepositCc with
@@ -496,7 +496,7 @@ testInvariantOwnerOnlySwap : Script ()
 testInvariantOwnerOnlySwap = script do
   (operator, alice, bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
 
-  aCoin <- submit pdogeIssuer do
+  aCoin <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
   (v1, aNotes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
@@ -506,7 +506,7 @@ testInvariantOwnerOnlySwap = script do
       commitments = ["cmt-oo-a"]
   let [aNote] = aNotes
 
-  cCoin <- submit ccIssuer do
+  cCoin <- submitMulti [ccIssuer, carol] [] do
     createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
   (v2, cNotes) <- submit carol do
     exerciseCmd v1 DepositCc with
@@ -550,7 +550,7 @@ testKnownWeaknessDuplicateCommitment : Script ()
 testKnownWeaknessDuplicateCommitment = script do
   (operator, alice, _bob, _carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
 
-  coinCid <- submit pdogeIssuer do
+  coinCid <- submitMulti [pdogeIssuer, alice] [] do
     createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 200.0
   (v1, notes) <- submit alice do
     exerciseCmd vaultCid DepositPdoge with
