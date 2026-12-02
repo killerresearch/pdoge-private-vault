@@ -39,7 +39,8 @@ template PdogeCoin
     owner : Party
     amount : Decimal
   where
-    signatory issuer, owner
+    signatory issuer
+    observer owner
     ensure amount > 0.0
 
     choice Transfer : ContractId PdogeCoin
@@ -73,7 +74,8 @@ template CcCoin
     owner : Party
     amount : Decimal
   where
-    signatory issuer, owner
+    signatory issuer
+    observer owner
     ensure amount > 0.0
 
     choice TransferCc : ContractId CcCoin
