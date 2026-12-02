@@ -1,0 +1,574 @@
+-- Tests for the PDOGE Private Vault (Daml Script).
+-- Run with:  daml test
+-- These run against the in-memory Daml engine (no ledger needed).
+-- They prove the CONTRACT LOGIC: deposits mint notes, only the owner
+-- can move a note, a note can be withdrawn exactly once, swaps are
+-- atomic, and the vault's conservation invariant holds.
+-- They do NOT prove anything about a live ledger, a real SupaNova
+-- instrument, or a real Canton participant — see TEST_REPORT.md.
+--
+-- The tests are organised around the critical invariants I1–I10 from
+-- design doc §11. testInvariantConservation checks I1/I6/I7/I8/I9
+-- across a multi-user, multi-operation scenario; testNegativeCases
+-- (I2/I3/I4/I10) plus testInvariantDoubleSpend, 
+-- testInvariantFailedSwapUnchanged and testInvariantOwnerOnlySwap
+-- prove the negative side. testKnownWeaknessDuplicateCommitment
+-- documents a REAL weakness (F-01, §10): commitments are not checked
+-- for uniqueness on-ledger.
+module PrivateVaultTest where
+
+import DA.Assert
+import Daml.Script
+import PrivateVault
+
+-- | Labelled equality check (DA.Assert's assertEq takes no label).
+check : (Eq a, Show a) => Text -> a -> a -> Script ()
+check _ expected actual = assertEq expected actual
+
+-- | Shared setup: operator, vault, issuers, and three users.
+setup : Script (Party, Party, Party, Party, Party, Party, ContractId Vault)
+setup = script do
+  operator <- allocateParty "VaultOperator"
+  alice <- allocateParty "Alice"
+  bob <- allocateParty "Bob"
+  carol <- allocateParty "Carol"
+  pdogeIssuer <- allocateParty "PdogeIssuer"
+  ccIssuer <- allocateParty "CcIssuer"
+  vaultCid <- submit operator do
+    createCmd Vault with
+      operator = operator
+      pdogeIssuer = pdogeIssuer
+      ccIssuer = ccIssuer
+      totalDepositedPdoge = 0.0
+      totalWithdrawnPdoge = 0.0
+      totalDepositedCc = 0.0
+      totalWithdrawnCc = 0.0
+      activeNotes = 0
+      heldPdoge = []
+      heldCc = []
+  pure (operator, alice, bob, carol, pdogeIssuer, ccIssuer, vaultCid)
+
+-- | Full happy path: deposit 200 PDOGE as 2x100 notes, privately
+-- transfer one note to Bob, Bob withdraws it to a fresh address.
+testDepositTransferWithdraw : Script ()
+testDepositTransferWithdraw = script do
+  (operator, alice, bob, _carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
+
+  -- Alice holds 1000 PDOGE (minted by the issuer for the test).
+  coinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 1000.0
+
+  -- Split off 200 PDOGE for the deposit; 800 stays outside the pool.
+  (depositCoin, _restCoin) <- submit alice do
+    exerciseCmd coinCid Split with amount1 = 200.0
+
+  -- Deposit 200 as two 100-notes. Commitments are labels here; in
+  -- production the browser computes sha256(denomination || secret).
+  (vaultCid2, notes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = depositCoin
+      denominations = [100.0, 100.0]
+      commitments = ["cmt-alice-100-a", "cmt-alice-100-b"]
+  check "two notes minted" 2 (length notes)
+
+  Some v <- queryContractId operator vaultCid2
+  check "deposited total" 200.0 v.totalDepositedPdoge
+  check "active notes" 2 v.activeNotes
+  check "held coins" 2 (length v.heldPdoge)
+
+  -- Alice privately transfers note #1 to Bob. No trade row, no holder
+  -- row — just a change of owner on the note.
+  let note1 :: note2 :: _ = notes
+  bobNote <- submit alice do
+    exerciseCmd note1 TransferNote with newOwner = bob
+  Some n1 <- queryContractId bob bobNote
+  check "note owner is now Bob" bob n1.owner
+  check "denomination unchanged" 100.0 n1.denomination
+
+  -- Bob withdraws his note to a FRESH address (breaks the link between
+  -- Alice's deposit address and Bob's payout address).
+  bobFresh <- allocateParty "BobFresh"
+  (vaultCid3, paidCoin) <- submit bob do
+    exerciseCmd vaultCid2 WithdrawPdoge with
+      owner = bob
+      note = bobNote
+      newOwner = bobFresh
+  Some paid <- queryContractId bobFresh paidCoin
+  check "withdraw amount" 100.0 paid.amount
+  check "withdraw owner" bobFresh paid.owner
+
+  Some v3 <- queryContractId operator vaultCid3
+  check "withdrawn total" 100.0 v3.totalWithdrawnPdoge
+  check "one note left" 1 v3.activeNotes
+  check "one held coin left" 1 (length v3.heldPdoge)
+  -- Conservation: deposited - withdrawn == value of active notes.
+  check "conservation holds" 100.0 (v3.totalDepositedPdoge - v3.totalWithdrawnPdoge)
+
+  -- Alice's second note is untouched and still hers.
+  Some n2 <- queryContractId alice note2
+  check "note2 still Alice's" alice n2.owner
+
+-- | Private swap: Alice offers a 100-PDOGE note for 9 CC; Carol
+-- accepts with her 9-CC note. Both notes change owner atomically.
+testPrivateSwap : Script ()
+testPrivateSwap = script do
+  (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
+
+  -- Alice deposits 100 PDOGE as one note.
+  coinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
+  (vaultCid2, notes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = coinCid
+      denominations = [100.0]
+      commitments = ["cmt-alice-100-swap"]
+  let [aliceNote] = notes
+
+  -- Carol deposits 9 CC as one note (CC uses free denominations).
+  ccCoinCid <- submit ccIssuer do
+    createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
+  (vaultCid3, ccNotes) <- submit carol do
+    exerciseCmd vaultCid2 DepositCc with
+      depositor = carol
+      coin = ccCoinCid
+      denominations = [9.0]
+      commitments = ["cmt-carol-9-swap"]
+  let [carolNote] = ccNotes
+
+  -- Alice posts the offer (operator co-signs: vault is a signatory).
+  offerCid <- submitMulti [alice, operator] [] do
+    createCmd SwapOffer with
+      maker = alice
+      vault = operator
+      makerNote = aliceNote
+      wantAsset = "CC"
+      wantAmount = 9.0
+
+  -- Carol accepts. Atomic: both notes change owner at once.
+  (noteForCarol, noteForAlice) <- submit carol do
+    exerciseCmd offerCid AcceptSwap with
+      taker = carol
+      takerNote = carolNote
+  Some nC <- queryContractId carol noteForCarol
+  check "Carol now owns the PDOGE note" carol nC.owner
+  check "PDOGE note is 100" 100.0 nC.denomination
+  Some nA <- queryContractId alice noteForAlice
+  check "Alice now owns the CC note" alice nA.owner
+  check "CC note is 9" 9.0 nA.denomination
+
+  Some v <- queryContractId operator vaultCid3
+  check "swap does not change note count" 2 v.activeNotes
+
+-- | Negative tests: everything that must fail, fails.
+testNegativeCases : Script ()
+testNegativeCases = script do
+  (operator, alice, bob, carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
+
+  coinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 500.0
+  (depositCoin, _rest) <- submit alice do
+    exerciseCmd coinCid Split with amount1 = 200.0
+  (vaultCid2, notes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = depositCoin
+      denominations = [100.0, 100.0]
+      commitments = ["cmt-neg-a", "cmt-neg-b"]
+  let note1 :: aliceNote2 :: _ = notes
+
+  -- 1. A stranger cannot transfer someone else's note.
+  submitMustFail carol do
+    exerciseCmd note1 TransferNote with newOwner = carol
+
+  -- 2. A stranger cannot withdraw someone else's note.
+  bobFresh <- allocateParty "BobFresh2"
+  submitMustFail bob do
+    exerciseCmd vaultCid2 WithdrawPdoge with
+      owner = bob
+      note = note1
+      newOwner = bobFresh
+
+  -- 3. Free denominations are rejected for PDOGE (137.5 is not
+  --    10 / 100 / 1000) — the anonymity mechanism is enforced.
+  badCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 137.5
+  submitMustFail alice do
+    exerciseCmd vaultCid2 DepositPdoge with
+      depositor = alice
+      coin = badCoin
+      denominations = [137.5]
+      commitments = ["cmt-bad-denom"]
+
+  -- 4. Deposit amount must equal the sum of denominations.
+  mismatchCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 150.0
+  submitMustFail alice do
+    exerciseCmd vaultCid2 DepositPdoge with
+      depositor = alice
+      coin = mismatchCoin
+      denominations = [100.0]
+      commitments = ["cmt-mismatch"]
+
+  -- 5. Double withdraw: withdraw once (ok), then withdraw the same
+  --    note again (must fail — the note is archived).
+  (vaultCid3, _paid) <- submit alice do
+    exerciseCmd vaultCid2 WithdrawPdoge with
+      owner = alice
+      note = note1
+      newOwner = bob
+  submitMustFail alice do
+    exerciseCmd vaultCid3 WithdrawPdoge with
+      owner = alice
+      note = note1
+      newOwner = bob
+
+  -- 6. Swap with the wrong asset must fail atomically.
+  -- Carol offers her 100-PDOGE note asking 50 CC. Alice tries to
+  -- accept with her own remaining PDOGE note (note2) — a PDOGE note
+  -- is not a CC note, so the asset check aborts the whole swap.
+  carolCoinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = carol, amount = 100.0
+  (vaultCid4, notes2) <- submit carol do
+    exerciseCmd vaultCid3 DepositPdoge with
+      depositor = carol
+      coin = carolCoinCid
+      denominations = [100.0]
+      commitments = ["cmt-carol-100"]
+  let [carolNote] = notes2
+  offerCid <- submitMulti [carol, operator] [] do
+    createCmd SwapOffer with
+      maker = carol
+      vault = operator
+      makerNote = carolNote
+      wantAsset = "CC"
+      wantAmount = 50.0
+  submitMustFail alice do
+    exerciseCmd offerCid AcceptSwap with
+      taker = alice
+      takerNote = aliceNote2
+
+-- ------------------------------------------------------------------
+-- Invariant helpers (design doc §11).
+-- ------------------------------------------------------------------
+
+-- | Denomination of one live note (the operator sees every note).
+noteDenom : Party -> ContractId ShieldedNote -> Script Decimal
+noteDenom p cid = do
+  Some n <- queryContractId p cid
+  pure n.denomination
+
+-- | Sum of denominations of a list of live notes.
+sumNoteDenoms : Party -> [ContractId ShieldedNote] -> Script Decimal
+sumNoteDenoms p cids = do
+  vals <- mapA (noteDenom p) cids
+  pure (sum vals)
+
+-- | Sum of amounts of a list of held PDOGE coin contracts.
+sumCoinAmounts : Party -> [ContractId PdogeCoin] -> Script Decimal
+sumCoinAmounts p cids = do
+  vals <- mapA (\cid -> do Some c <- queryContractId p cid; pure c.amount) cids
+  pure (sum vals)
+
+-- | Sum of amounts of a list of held CC coin contracts.
+sumCcAmounts : Party -> [ContractId CcCoin] -> Script Decimal
+sumCcAmounts p cids = do
+  vals <- mapA (\cid -> do Some c <- queryContractId p cid; pure c.amount) cids
+  pure (sum vals)
+
+-- | Assert the full conservation invariant (I1, I6, I9) for both
+-- assets against the currently-live note and held-coin contract ids.
+checkConservation : Party -> ContractId Vault -> [ContractId ShieldedNote] -> [ContractId ShieldedNote] -> Script ()
+checkConservation operator vaultCid pdogeNotes ccNotes = do
+  Some v <- queryContractId operator vaultCid
+  pdogeSum <- sumNoteDenoms operator pdogeNotes
+  ccSum <- sumNoteDenoms operator ccNotes
+  check "I1 pdoge conservation" pdogeSum (v.totalDepositedPdoge - v.totalWithdrawnPdoge)
+  check "I1 cc conservation" ccSum (v.totalDepositedCc - v.totalWithdrawnCc)
+  check "I9 withdrawn <= deposited (pdoge)" True (v.totalWithdrawnPdoge <= v.totalDepositedPdoge)
+  check "I9 withdrawn <= deposited (cc)" True (v.totalWithdrawnCc <= v.totalDepositedCc)
+  check "I6 activeNotes count" (length pdogeNotes + length ccNotes) v.activeNotes
+  heldPdogeSum <- sumCoinAmounts operator v.heldPdoge
+  check "I6 held pdoge backs notes" pdogeSum heldPdogeSum
+  check "I6 held pdoge count" (length pdogeNotes) (length v.heldPdoge)
+  heldCcSum <- sumCcAmounts operator v.heldCc
+  check "I6 held cc backs notes" ccSum heldCcSum
+  check "I6 held cc count" (length ccNotes) (length v.heldCc)
+
+-- | I1/I6/I7/I8/I9 across a multi-user, multi-operation scenario:
+-- three deposits (two assets), a private transfer, a withdraw, and a
+-- private swap. Conservation is re-checked after EVERY step.
+testInvariantConservation : Script ()
+testInvariantConservation = script do
+  (operator, alice, bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
+
+  -- Alice deposits 300 PDOGE as 3x100 notes.
+  aCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 300.0
+  (v1, aNotes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = aCoin
+      denominations = [100.0, 100.0, 100.0]
+      commitments = ["cmt-cons-a1", "cmt-cons-a2", "cmt-cons-a3"]
+  checkConservation operator v1 aNotes []
+
+  -- Bob deposits 1000 PDOGE as 1x1000 note.
+  bCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = bob, amount = 1000.0
+  (v2, bNotes) <- submit bob do
+    exerciseCmd v1 DepositPdoge with
+      depositor = bob
+      coin = bCoin
+      denominations = [1000.0]
+      commitments = ["cmt-cons-b1"]
+  checkConservation operator v2 (aNotes ++ bNotes) []
+
+  -- Carol deposits 27 CC as 3x9 notes.
+  cCoin <- submit ccIssuer do
+    createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 27.0
+  (v3, cNotes) <- submit carol do
+    exerciseCmd v2 DepositCc with
+      depositor = carol
+      coin = cCoin
+      denominations = [9.0, 9.0, 9.0]
+      commitments = ["cmt-cons-c1", "cmt-cons-c2", "cmt-cons-c3"]
+  checkConservation operator v3 (aNotes ++ bNotes) cNotes
+
+  let a1 :: a2 :: a3 :: [] = aNotes
+  let b1 :: [] = bNotes
+  let c1 :: c2 :: c3 :: [] = cNotes
+
+  -- Alice privately transfers one 100-note to Bob.
+  a1ForBob <- submit alice do
+    exerciseCmd a1 TransferNote with newOwner = bob
+  -- I8: transfer preserves denomination + commitment, only owner changes.
+  Some a1n <- queryContractId operator a1ForBob
+  check "I8 transfer keeps denomination" 100.0 a1n.denomination
+  check "I8 transfer keeps commitment" "cmt-cons-a1" a1n.commitment
+  check "I8 transfer changes owner" bob a1n.owner
+  checkConservation operator v3 [a1ForBob, a2, a3, b1] cNotes
+
+  -- Bob withdraws his 100-note to a FRESH address.
+  bobFresh <- allocateParty "BobFreshCons"
+  (v4, paidCoin) <- submit bob do
+    exerciseCmd v3 WithdrawPdoge with
+      owner = bob
+      note = a1ForBob
+      newOwner = bobFresh
+  Some paid <- queryContractId bobFresh paidCoin
+  check "I7 withdraw pays exact amount" 100.0 paid.amount
+  check "I7 withdraw pays fresh address" bobFresh paid.owner
+  checkConservation operator v4 [a2, a3, b1] cNotes
+
+  -- Alice swaps a 100-PDOGE note for Carol's 9-CC note (atomic).
+  offerCid <- submitMulti [alice, operator] [] do
+    createCmd SwapOffer with
+      maker = alice
+      vault = operator
+      makerNote = a2
+      wantAsset = "CC"
+      wantAmount = 9.0
+  (pdogeForCarol, ccForAlice) <- submit carol do
+    exerciseCmd offerCid AcceptSwap with
+      taker = carol
+      takerNote = c1
+  -- I8: swap preserves denomination + commitment, only owner changes.
+  Some s1 <- queryContractId operator pdogeForCarol
+  check "I8 swap keeps pdoge denomination" 100.0 s1.denomination
+  check "I8 swap keeps pdoge commitment" "cmt-cons-a2" s1.commitment
+  check "I8 swap pdoge now Carol's" carol s1.owner
+  Some s2 <- queryContractId operator ccForAlice
+  check "I8 swap keeps cc denomination" 9.0 s2.denomination
+  check "I8 swap keeps cc commitment" "cmt-cons-c1" s2.commitment
+  check "I8 swap cc now Alice's" alice s2.owner
+  -- After the swap: PDOGE notes are a3, b1, pdogeForCarol; CC notes are
+  -- ccForAlice, c2, c3. Conservation must still hold for both assets.
+  -- (The swap does not touch the Vault contract, so v4 is still live.)
+  checkConservation operator v4 [a3, b1, pdogeForCarol] [ccForAlice, c2, c3]
+
+-- | I2 — a note can be spent exactly once, by any path.
+-- Withdraw-then-withdraw, swap-then-withdraw, accept-twice: all fail.
+testInvariantDoubleSpend : Script ()
+testInvariantDoubleSpend = script do
+  (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
+
+  coinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 200.0
+  (v1, notes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = coinCid
+      denominations = [100.0, 100.0]
+      commitments = ["cmt-ds-a", "cmt-ds-b"]
+  let n1 :: n2 :: [] = notes
+
+  -- I2a: withdraw n1, then withdraw the SAME contract id again.
+  bobFresh <- allocateParty "BobFreshDS"
+  (v2, _paid) <- submit alice do
+    exerciseCmd v1 WithdrawPdoge with owner = alice, note = n1, newOwner = bobFresh
+  submitMustFail alice do
+    exerciseCmd v2 WithdrawPdoge with owner = alice, note = n1, newOwner = bobFresh
+
+  -- I2b: swap n2 away, then try to withdraw the OLD (archived) n2.
+  ccCoin <- submit ccIssuer do
+    createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
+  (v3, ccNotes) <- submit carol do
+    exerciseCmd v2 DepositCc with
+      depositor = carol
+      coin = ccCoin
+      denominations = [9.0]
+      commitments = ["cmt-ds-c"]
+  let [cNote] = ccNotes
+  offerCid <- submitMulti [alice, operator] [] do
+    createCmd SwapOffer with
+      maker = alice
+      vault = operator
+      makerNote = n2
+      wantAsset = "CC"
+      wantAmount = 9.0
+  (_pdogeForCarol, _ccForAlice) <- submit carol do
+    exerciseCmd offerCid AcceptSwap with taker = carol, takerNote = cNote
+  submitMustFail alice do
+    exerciseCmd v3 WithdrawPdoge with owner = alice, note = n2, newOwner = bobFresh
+
+  -- I2c: the offer was consumed by the swap; accepting it again fails.
+  submitMustFail carol do
+    exerciseCmd offerCid AcceptSwap with taker = carol, takerNote = cNote
+
+-- | I5/I10 — a failed swap changes NOTHING: both notes keep their
+-- owner and denomination, the note count is unchanged, and the offer
+-- is still live for a correct taker.
+testInvariantFailedSwapUnchanged : Script ()
+testInvariantFailedSwapUnchanged = script do
+  (operator, alice, _bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
+
+  aCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
+  (v1, aNotes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = aCoin
+      denominations = [100.0]
+      commitments = ["cmt-fs-a"]
+  let [aNote] = aNotes
+
+  cCoin <- submit ccIssuer do
+    createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
+  (v2, cNotes) <- submit carol do
+    exerciseCmd v1 DepositCc with
+      depositor = carol
+      coin = cCoin
+      denominations = [9.0]
+      commitments = ["cmt-fs-c"]
+  let [cNote] = cNotes
+
+  -- Maker asks 50 CC; Carol's note is only 9 CC (I10) -> must fail.
+  offerCid <- submitMulti [alice, operator] [] do
+    createCmd SwapOffer with
+      maker = alice
+      vault = operator
+      makerNote = aNote
+      wantAsset = "CC"
+      wantAmount = 50.0
+  submitMustFail carol do
+    exerciseCmd offerCid AcceptSwap with taker = carol, takerNote = cNote
+
+  -- After the failed swap NOTHING moved.
+  Some an <- queryContractId operator aNote
+  check "I5 failed swap: pdoge note still Alice's" alice an.owner
+  check "I5 failed swap: pdoge denomination unchanged" 100.0 an.denomination
+  Some cn <- queryContractId operator cNote
+  check "I5 failed swap: cc note still Carol's" carol cn.owner
+  check "I5 failed swap: cc denomination unchanged" 9.0 cn.denomination
+  Some v <- queryContractId operator v2
+  check "I5 failed swap: note count unchanged" 2 v.activeNotes
+  Some _offer <- queryContractId operator offerCid
+  pure ()
+
+-- | I3 — only the owner of a note can spend it as a swap side.
+-- A stranger cannot accept an offer with someone else's note, and the
+-- maker cannot accept her own offer with someone else's note either.
+-- (After both failures the intended taker can still accept: the offer
+-- was not consumed by the failed attempts.)
+testInvariantOwnerOnlySwap : Script ()
+testInvariantOwnerOnlySwap = script do
+  (operator, alice, bob, carol, pdogeIssuer, ccIssuer, vaultCid) <- setup
+
+  aCoin <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 100.0
+  (v1, aNotes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = aCoin
+      denominations = [100.0]
+      commitments = ["cmt-oo-a"]
+  let [aNote] = aNotes
+
+  cCoin <- submit ccIssuer do
+    createCmd CcCoin with issuer = ccIssuer, owner = carol, amount = 9.0
+  (v2, cNotes) <- submit carol do
+    exerciseCmd v1 DepositCc with
+      depositor = carol
+      coin = cCoin
+      denominations = [9.0]
+      commitments = ["cmt-oo-c"]
+  let [cNote] = cNotes
+
+  offerCid <- submitMulti [alice, operator] [] do
+    createCmd SwapOffer with
+      maker = alice
+      vault = operator
+      makerNote = aNote
+      wantAsset = "CC"
+      wantAmount = 9.0
+
+  -- Bob is not the owner of Carol's CC note.
+  submitMustFail bob do
+    exerciseCmd offerCid AcceptSwap with taker = bob, takerNote = cNote
+
+  -- Alice cannot accept her own offer with Carol's note either.
+  submitMustFail alice do
+    exerciseCmd offerCid AcceptSwap with taker = alice, takerNote = cNote
+
+  -- The intended taker CAN still accept afterwards.
+  (_pdogeForCarol, _ccForAlice) <- submit carol do
+    exerciseCmd offerCid AcceptSwap with taker = carol, takerNote = cNote
+  pure ()
+
+-- | KNOWN WEAKNESS F-01 (desain §10), didokumentasikan sebagai test —
+-- BUKAN sebagai perilaku yang diinginkan.
+-- noteId == commitment, dan kontrak TIDAK memeriksa keunikan commitment.
+-- Dua deposit dengan commitment yang sama menghasilkan dua note
+-- berbeda (contract id berbeda) dengan noteId yang SAMA. Ini tidak
+-- memungkinkan double-spend (kepemilikan diatur oleh contract id,
+-- bukan noteId), tapi indexer off-ledger yang memakai noteId sebagai
+-- kunci akan bingung. Perbaikan (cek keunikan on-ledger / noteId acak
+-- dari vault) masuk checklist audit §12.
+testKnownWeaknessDuplicateCommitment : Script ()
+testKnownWeaknessDuplicateCommitment = script do
+  (operator, alice, _bob, _carol, pdogeIssuer, _ccIssuer, vaultCid) <- setup
+
+  coinCid <- submit pdogeIssuer do
+    createCmd PdogeCoin with issuer = pdogeIssuer, owner = alice, amount = 200.0
+  (v1, notes) <- submit alice do
+    exerciseCmd vaultCid DepositPdoge with
+      depositor = alice
+      coin = coinCid
+      denominations = [100.0, 100.0]
+      commitments = ["cmt-DUP", "cmt-DUP"]
+  let n1 :: n2 :: [] = notes
+  check "same commitment yields two distinct notes" True (n1 /= n2)
+  Some x1 <- queryContractId operator n1
+  Some x2 <- queryContractId operator n2
+  check "both notes share the commitment" x1.commitment x2.commitment
+  check "both notes still Alice's" alice x2.owner
+  -- Withdrawing one leaves the other fully usable.
+  bobFresh <- allocateParty "BobFreshDup"
+  (v2, _paid) <- submit alice do
+    exerciseCmd v1 WithdrawPdoge with owner = alice, note = n1, newOwner = bobFresh
+  Some stillThere <- queryContractId operator n2
+  check "second note survives first withdraw" alice stillThere.owner
+  Some v <- queryContractId operator v2
+  check "one note left after dup withdraw" 1 v.activeNotes
